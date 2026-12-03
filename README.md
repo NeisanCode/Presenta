@@ -1,16 +1,41 @@
-# Presenta
+# Presenta — PresenceQR
 
-A full-stack JavaScript starter for a presentation app.
+Application de gestion des présences des étudiants par **carte scolaire avec code QR**.
+L'étudiant scanne sa carte au **début** et à la **fin** du cours ; le système enregistre les deux
+pointages et en déduit automatiquement sa présence.
 
-- **Frontend** — React 19 + Vite, written in JSX, styled with Tailwind CSS v4
-- **Backend** — Express 5 + Drizzle ORM on PostgreSQL, plain JavaScript (ESM)
-- **Workspace** — pnpm workspace with `backend/` and `frontend/` as separate packages
-- **Database** — Postgres 17 via Docker Compose
+Ce README rassemble deux parties :
+
+1. **Le contexte métier** du projet (repris de [`ABOUT.md`](./ABOUT.md)) — problème, périmètre,
+   règles de présence et modèle de données visé.
+2. **Le fonctionnement technique actuel** — structure du dépôt, configuration et commandes.
+
+> Ce fichier sert de référence à toute personne ou IA qui travaille sur le code.
+> `ABOUT.md` reste disponible séparément ; les informations importantes y sont reprises ici.
+
+### État actuel
+
+Le projet est pour l'instant une **base technique fonctionnelle** : API Express, base PostgreSQL,
+Drizzle et interface React/Tailwind. Les fonctionnalités métier du MVP (scan QR, pointages,
+calcul des statuts, page des présences) décrites ci-dessous ne sont **pas encore implémentées**.
+
+- **Frontend** — React 19 + Vite, en JSX, stylé avec Tailwind CSS v4
+- **Backend** — Express 5 + Drizzle ORM sur PostgreSQL, en JavaScript (ESM)
+- **Workspace** — pnpm avec `backend/` et `frontend/` comme paquets séparés
+- **Base de données** — Postgres 17 via Docker Compose
 
 ---
 
 ## Table of contents
 
+- [À propos du projet](#à-propos-du-projet)
+  - [Problème](#problème)
+  - [Périmètre du MVP](#périmètre-du-mvp)
+  - [Règles métier](#règles-métier)
+  - [Modèle de données visé](#modèle-de-données-visé)
+  - [Flux principal visé](#flux-principal-visé)
+  - [Méthode de travail](#méthode-de-travail)
+  - [Vocabulaire](#vocabulaire)
 - [How it works](#how-it-works)
 - [Project structure](#project-structure)
 - [Requirements](#requirements)
@@ -23,6 +48,117 @@ A full-stack JavaScript starter for a presentation app.
 - [Frontend notes](#frontend-notes)
 - [Adding a new feature](#adding-a-new-feature)
 - [Troubleshooting](#troubleshooting)
+
+---
+
+## À propos du projet
+
+### Problème
+
+L'appel oral en début de cours fait perdre du temps, génère des erreurs et ne vérifie la présence
+qu'une seule fois : un étudiant peut répondre puis partir. Le **double pointage** (début + fin)
+permet de vérifier la participation réelle.
+
+### Périmètre du MVP
+
+- **Une seule classe, un seul cours** (plusieurs séances possibles).
+- Scan du QR avec la **caméra d'un téléphone**, dans le navigateur.
+- Enregistrement du pointage **DÉBUT** ou **FIN** en base de données.
+- Calcul automatique du statut de présence.
+- Une page qui liste les présences de la séance.
+
+**Hors MVP** (plus tard) : connexion/rôles, espace étudiant, espace gestionnaire complet,
+multi-classes, notifications, statistiques, export, mode hors ligne.
+
+**Stack technique prévue** (selon `ABOUT.md`) :
+
+| Couche | Technologie prévue | Technologie actuelle |
+| --- | --- | --- |
+| Back-end | Node.js (API REST) + TypeScript | Node.js + Express 5, JavaScript ESM |
+| ORM | Drizzle ORM + drizzle-kit | Drizzle ORM + drizzle-kit |
+| Base de données | PostgreSQL | PostgreSQL 17 |
+| Front-end | React (Vite) + TypeScript | React 19 (Vite), JSX |
+| Lecture du QR | Bibliothèque JS navigateur (ex. `html5-qrcode`) | À installer |
+
+> ⚠️ `ABOUT.md` prévoit TypeScript ; le dépôt utilise actuellement JavaScript/JSX. À aligner
+> avant d'implémenter le MVP.
+
+### Règles métier
+
+| Pointage début | Pointage fin | Statut |
+| :-: | :-: | --- |
+| ✅ | ✅ | `PRESENT` |
+| ✅ | ❌ | `DEPART_ANTICIPE` |
+| ❌ | ✅ | `ARRIVEE_TARDIVE` |
+| ❌ | ❌ | `ABSENT` |
+
+- Un étudiant ne peut avoir qu'**un seul** pointage `DEBUT` et **un seul** pointage `FIN` par
+  séance. Un doublon est refusé avec le message « déjà enregistré ».
+- Un QR inconnu est refusé.
+- L'heure du pointage est générée **côté serveur**, jamais par le navigateur.
+- Le statut est **calculé** à partir des pointages, jamais saisi à la main.
+- Contrainte d'unicité : `pointage (etudiant_id, seance_id, type)`.
+
+### Modèle de données visé
+
+```mermaid
+erDiagram
+    CLASSE ||--o{ ETUDIANT : regroupe
+    CLASSE ||--o{ COURS : suit
+    COURS ||--o{ SEANCE : comporte
+    ETUDIANT ||--o{ POINTAGE : effectue
+    SEANCE ||--o{ POINTAGE : recoit
+
+    CLASSE { uuid id PK
+             varchar nom }
+    ETUDIANT { uuid id PK
+               varchar matricule UK
+               varchar nom
+               varchar prenom
+               varchar code_qr UK
+               uuid classe_id FK }
+    COURS { uuid id PK
+            varchar intitule
+            uuid classe_id FK }
+    SEANCE { uuid id PK
+             uuid cours_id FK
+             timestamptz heure_debut
+             timestamptz heure_fin }
+    POINTAGE { uuid id PK
+               uuid etudiant_id FK
+               uuid seance_id FK
+               varchar type "DEBUT ou FIN"
+               timestamptz horodatage_serveur }
+```
+
+Actuellement, seul le prototype de table `users` existe dans
+[`backend/src/db/schema.js`](./backend/src/db/schema.js). Les tables ci-dessus seront ajoutées
+au fur et à mesure du MVP (voir [Database workflow](#database-workflow)).
+
+### Flux principal visé
+
+```mermaid
+flowchart LR
+    E([Étudiant]) -- carte QR --> T["Téléphone<br/>page Scan (React)"]
+    T -- "POST /api/pointages" --> API["API Node.js"]
+    API --> D["Drizzle ORM"]
+    D <--> DB[("PostgreSQL")]
+    API -- "confirmation / refus" --> T
+    G([Gestionnaire]) --> P["Page Présences (React)"]
+    P -- "GET /api/presences" --> API
+```
+
+### Méthode de travail
+
+Projet mené en **Agile / Scrum** (sprints de 2 semaines). Principes à respecter dans le code :
+**simplicité** (pas de fonctionnalité non demandée), **petites livraisons**, **tests sur les règles
+métier**, code lisible et relu.
+
+### Vocabulaire
+
+- **Séance** : une occurrence d'un cours (date, heure de début, heure de fin).
+- **Pointage** : un scan validé, de type `DEBUT` ou `FIN`.
+- **Statut** : résultat calculé de la présence d'un étudiant pour une séance.
 
 ---
 
@@ -91,8 +227,9 @@ separately (or can serve those static files — see [Frontend notes](#frontend-n
 │
 ├── docker-compose.yml        # PostgreSQL service
 ├── pnpm-workspace.yaml       # Workspace packages + approved build scripts
+├── ABOUT.md                  # Original product context (PresenceQR, in French)
 ├── package.json              # Root scripts (dev, build, lint, db:*)
-└── README.md
+└── README.md                 # This file: product context + technical docs
 ```
 
 **Rule of thumb:** UI and browser code live in `frontend/`; anything that touches the database,
@@ -270,6 +407,10 @@ Opens Drizzle Studio in the browser, connected using `DATABASE_URL`.
 
 Base URL in development: `http://localhost:3000` (or `/api` through the Vite proxy).
 
+These are the **current starter endpoints**. The MVP endpoints described in `ABOUT.md` are
+`POST /api/pointages` (scan) and `GET /api/presences` (session attendance list); they still need
+to be implemented.
+
 | Method | Route | Body | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/health` | — | Server status; `200` if the database responds, `503` otherwise |
@@ -337,34 +478,54 @@ Errors are returned as JSON, e.g. `{ "error": "User not found" }`.
 
 ## Adding a new feature
 
-Example: a `presentations` resource.
+Example: the `pointages` table from the MVP model.
 
-1. **Define the table** in `backend/src/db/schema.js`:
+1. **Define the table** in `backend/src/db/schema.js` (les tables `etudiants` et `seances`
+   référencées doivent exister) :
 
    ```js
-   export const presentations = pgTable("presentations", {
-     id: serial("id").primaryKey(),
-     title: text("title").notNull(),
-     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-   });
+   import {
+     pgTable, uuid, varchar, timestamp, uniqueIndex,
+   } from "drizzle-orm/pg-core";
+
+   export const pointages = pgTable(
+     "pointage",
+     {
+       id: uuid("id").primaryKey().defaultRandom(),
+       etudiantId: uuid("etudiant_id").notNull(),
+       seanceId: uuid("seance_id").notNull(),
+       type: varchar("type", { length: 10 }).notNull(), // DEBUT ou FIN
+       horodatageServeur: timestamp("horodatage_serveur", { withTimezone: true })
+         .notNull()
+         .defaultNow(),
+     },
+     (table) => [
+       uniqueIndex("pointage_etudiant_seance_type_unique").on(
+         table.etudiantId, table.seanceId, table.type,
+       ),
+     ],
+   );
    ```
 
-2. **Generate and apply the migration**:
+2. **Generate and apply the migration** :
 
    ```bash
    pnpm db:generate
    pnpm db:migrate
    ```
 
-3. **Add a router** in `backend/src/routes/presentations.js`, following `users.js`.
+3. **Add a router** in `backend/src/routes/pointages.js`, following `users.js`. Rappelez-vous :
+   l'horodatage vient du serveur, le statut est calculé et un doublon est refusé avec
+   « déjà enregistré ».
 
-4. **Register it** in `backend/src/app.js`:
+4. **Register it** in `backend/src/app.js` :
 
    ```js
-   app.use("/api/presentations", presentationsRouter);
+   app.use("/api/pointages", pointagesRouter);
    ```
 
-5. **Consume it** from a React component in `frontend/src/` with `fetch("/api/presentations")`.
+5. **Consume it** from a React component in `frontend/src/` avec
+   `fetch("/api/pointages")` (la page de scan utilisera `html5-qrcode` pour lire la carte).
 
 ---
 
